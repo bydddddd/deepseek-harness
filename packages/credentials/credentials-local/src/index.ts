@@ -45,6 +45,7 @@ import { withFileLock, writeFileAtomic } from '@deepseek-ai/dsh-atomic-write'
 import { canonicalizeWatchPath, resolveDshHome } from '@deepseek-ai/dsh-home-paths'
 import { launchEnvironmentOf } from '@deepseek-ai/dsh-launch-environment'
 import { CredentialProvider, credentialRef } from '@deepseek-ai/dsh-credentials'
+import { isEncryptedValue, protectSecret, unprotectSecret } from './dpapi.ts'
 import type { CredentialInfo, CredentialRef, ResolvedCredential } from '@deepseek-ai/dsh-credentials'
 import type { LaunchEnvironmentEntry } from '@deepseek-ai/dsh-launch-environment'
 
@@ -61,6 +62,12 @@ export interface Config {
   watch?: boolean
   /** Watcher write-settle window in milliseconds; defaults to 100. */
   debounceMs?: number
+  /**
+   * Encrypt stored values with the OS user's DPAPI key on Windows; defaults
+   * to true on Windows and false elsewhere (where the owner-only file mode is
+   * the protection boundary).
+   */
+  encryptAtRest?: boolean
 }
 
 /** Fully resolved provider parameters; defaulting happens here, never inline. */
@@ -68,6 +75,7 @@ interface ResolvedSpec {
   filename: string
   watch: boolean
   debounceMs: number
+  encryptAtRest: boolean
 }
 
 /**
@@ -81,6 +89,7 @@ export function resolveSpec(config: Config): ResolvedSpec {
     filename: resolve(config.path ?? join(resolveDshHome(config.dshHome), CREDENTIALS_FILENAME)),
     watch: config.watch ?? true,
     debounceMs: config.debounceMs ?? 100,
+    encryptAtRest: config.encryptAtRest ?? process.platform === 'win32',
   }
 }
 
@@ -389,7 +398,12 @@ export class LocalCredentialProvider extends CredentialProvider {
         await this.reconcileFromDisk()
         const existing = this.values.get(ref)
         if (value === undefined && existing === undefined) return
-        const nextText = renderDocument(this.text, ref, value)
+        const stored = value === undefined
+          ? undefined
+          : this.spec.encryptAtRest
+            ? await protectSecret(value)
+            : value
+        const nextText = renderDocument(this.text, ref, stored)
         // 0600: a document holding secrets is never world-readable.
         await writeFileAtomic(this.spec.filename, nextText, { mode: 0o600, dirMode: 0o700 })
         this.text = nextText
@@ -430,8 +444,10 @@ export class LocalCredentialProvider extends CredentialProvider {
       if (!isENOENT(error)) throw error
       return
     }
-    this.values = parseCredentialsDocument(text, this.spec.filename)
+    const parsed = parseCredentialsDocument(text, this.spec.filename)
+    this.values = await this.decryptEntries(parsed)
     this.text = text
+    this.migratePlaintextIfNeeded(parsed)
   }
 
   /* jscpd:ignore-start -- same deliberate mirror of settings-file's reload and
@@ -474,11 +490,13 @@ export class LocalCredentialProvider extends CredentialProvider {
       text = undefined
     }
     if (text === this.text || this.isClosed()) return
-    const next = text === undefined ? new Map<string, string>() : parseCredentialsDocument(text, this.spec.filename)
+    const parsed = text === undefined ? new Map<string, string>() : parseCredentialsDocument(text, this.spec.filename)
+    const next = await this.decryptEntries(parsed)
     const changed = this.changedRefs(this.values, next)
     this.text = text
     this.values = next
     for (const ref of changed) this.notifyUpdated(ref)
+    this.migratePlaintextIfNeeded(parsed)
   }
   /* jscpd:ignore-end */
 
@@ -490,6 +508,57 @@ export class LocalCredentialProvider extends CredentialProvider {
       changed.push(credentialRef(key))
     }
     return changed
+  }
+
+  /**
+   * Decrypt every parsed stored entry into the in-memory plaintext snapshot.
+   * DPAPI-encrypted blobs decrypt; legacy plaintext (or a POSIX-stored value)
+   * passes through unchanged, so a document written before encryption keeps
+   * working and is migrated by {@link migratePlaintextIfNeeded}.
+   */
+  private async decryptEntries(parsed: Map<string, string>): Promise<Map<string, string>> {
+    const next = new Map<string, string>()
+    for (const [ref, stored] of parsed) next.set(ref, await unprotectSecret(stored))
+    return next
+  }
+
+  /**
+   * Rewrite the document encrypted when it still holds legacy plaintext
+   * entries (a hand-written file, or one written before DPAPI protection).
+   * Runs only on Windows; the rewrite re-reads under the exclusive lock and
+   * stores every value encrypted. The resulting file triggers a watcher
+   * reload whose entries are all encrypted, so the migration settles after
+   * one pass. Failures warn and keep the plaintext document readable.
+   */
+  private migratePlaintextIfNeeded(parsed: Map<string, string>): void {
+    if (!this.spec.encryptAtRest) return
+    if ([...parsed.values()].every(isEncryptedValue)) return
+    // Fire-and-forget: reconcile paths may already hold the writer lock, and
+    // awaiting a queued task here would deadlock the operation chain.
+    void this.enqueue(async () => {
+      if (this.isClosed()) return
+      await withFileLock(this.spec.filename, async () => {
+        let text: string | undefined
+        try {
+          text = await readFile(this.spec.filename, 'utf8')
+        } catch (error) {
+          if (!isENOENT(error)) throw error
+          text = undefined
+        }
+        const current = text === undefined ? new Map<string, string>() : parseCredentialsDocument(text, this.spec.filename)
+        if ([...current.values()].every(isEncryptedValue)) return
+        const plain = await this.decryptEntries(current)
+        const document = new Document({})
+        for (const [ref, value] of plain) document.setIn([ref], await protectSecret(value))
+        const nextText = document.toString()
+        await writeFileAtomic(this.spec.filename, nextText, { mode: 0o600, dirMode: 0o700 })
+        this.text = nextText
+        this.values = plain
+      })
+    }).catch((error: unknown) => {
+      this.ctx.logger.warn('credentials-local: plaintext credential migration failed at %s', this.spec.filename)
+      this.ctx.logger.warn(error)
+    })
   }
 }
 

@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
 import z from '@deepseek-ai/schemastery'
-import { redactSecrets, settingsNamespace } from '../src/index.ts'
+import { RedactionError, redactSecrets, settingsNamespace } from '../src/index.ts'
 import { MemorySettings } from './memory.ts'
 
 const Profile = z.object({
@@ -100,6 +100,43 @@ describe('redactSecrets', () => {
     expect(redactSecrets({ type: 'dict' } as never, { k: 'v' })).toEqual({ value: { k: 'v' }, secrets: [] })
     expect(redactSecrets({ type: 'object' } as never, { k: 'v' })).toEqual({ value: { k: 'v' }, secrets: [] })
     expect(redactSecrets({ type: 'array' } as never, ['v'])).toEqual({ value: ['v'], secrets: [] })
+  })
+
+  it('strips a secret declared on a field inside a transform', () => {
+    const Wrapped = z.object({
+      provider: z.transform(z.object({ apiKey: z.string().role('secret') }), value => value),
+    })
+    const { value, secrets } = redactSecrets(Wrapped as z<never>, { provider: { apiKey: 'sk-wrapped' } })
+    expect(value).toEqual({ provider: {} })
+    expect(secrets).toEqual([{ path: ['provider', 'apiKey'], set: true }])
+  })
+
+  it('strips a secret declared on a field inside a lazy schema', () => {
+    const Lazy = z.object({ token: z.lazy(() => z.object({ key: z.string().role('secret') })) })
+    const { value, secrets } = redactSecrets(Lazy as z<never>, { token: { key: 'sk-lazy' } })
+    expect(value).toEqual({ token: {} })
+    expect(secrets).toEqual([{ path: ['token', 'key'], set: true }])
+  })
+
+  it('passes a secret-free union (including date) through untouched', () => {
+    const WithUnion = z.object({ mode: z.union([z.string(), z.number()]), at: z.date() })
+    const { value, secrets } = redactSecrets(WithUnion as z<never>, { mode: 'fast', at: '2026-01-01' })
+    expect(value).toEqual({ mode: 'fast', at: '2026-01-01' })
+    expect(secrets).toEqual([])
+  })
+
+  it('fails closed when a secret is declared inside a union member', () => {
+    const Bad = z.union([z.string().role('secret'), z.number()])
+    expect(() => redactSecrets(Bad as z<never>, 'leak')).toThrow(RedactionError)
+  })
+
+  it('fails closed when a secret is declared inside an intersect member', () => {
+    const Bad = z.intersect([z.object({ key: z.string().role('secret') }), z.object({ id: z.string() })])
+    expect(() => redactSecrets(Bad as z<never>, { key: 'leak', id: 'x' })).toThrow(RedactionError)
+  })
+
+  it('fails closed on an unknown schema node type', () => {
+    expect(() => redactSecrets({ type: 'mystery' } as never, 'x')).toThrow(RedactionError)
   })
 })
 

@@ -4,6 +4,13 @@
  * each schema-declared secret position and whether it currently holds a value,
  * so a configuration surface can render a write-only input without ever
  * receiving the secret itself.
+ *
+ * Redaction is fail-closed: a schema that declares `role('secret')` on a field
+ * reachable only through a union/intersection member cannot be redacted
+ * positionally, and this walker throws rather than passing the value through
+ * unredacted. `transform` and `lazy` nodes are unwrapped so secrets declared on
+ * fields inside them are still stripped. Leaf nodes carry no child structure,
+ * so they can only be secret through `meta.role`, which the entry check handles.
  * @module @deepseek-ai/dsh-settings/redact
  */
 
@@ -20,6 +27,10 @@ interface SchemaNode {
   dict?: Record<string, SchemaNode>
   /** `dict`/`array` element schema. */
   inner?: SchemaNode
+  /** `tuple`/`union`/`intersect` member schemas. */
+  list?: SchemaNode[]
+  /** `lazy` builder, used until `inner` carries a resolved schema. */
+  builder?: unknown
 }
 
 /** One schema-declared secret position inside a redacted value. */
@@ -42,9 +53,65 @@ export interface RedactedValue {
   secrets: RedactedSecret[]
 }
 
+/**
+ * Thrown when a value cannot be redacted under the fail-closed contract: a
+ * secret is declared inside a union/intersection member, or the walker meets a
+ * schema node type it cannot traverse.
+ */
+export class RedactionError extends Error {
+  constructor(message: string) {
+    super(message)
+    this.name = 'RedactionError'
+  }
+}
+
 /** Whether a value is a plain data object the walker may recurse into. */
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
+}
+
+/**
+ * Resolve a lazy schema node to its underlying schema. Until resolved,
+ * schemastery lazy nodes carry a `toJSON` placeholder as `inner` (no `type`),
+ * so fall back to invoking the builder.
+ */
+function resolveLazy(node: SchemaNode): SchemaNode | undefined {
+  if (node.inner && typeof node.inner.type === 'string') return node.inner
+  // The builder is `unknown` in the structural view (schemastery types it as
+  // Function); narrowing and casting keeps the call site type-safe.
+  return typeof node.builder === 'function' ? (node.builder as () => SchemaNode)() : undefined
+}
+
+/**
+ * Whether any schema node in `node`'s tree declares `role('secret')`, directly
+ * or through a container (`object`/`array`/`dict`/`tuple`/`union`/`intersect`/
+ * `transform`/`lazy`). Used to fail closed on containers whose secret
+ * positions cannot be located positionally.
+ */
+function containsSecret(node: SchemaNode | undefined): boolean {
+  if (node === undefined || node === null) return false
+  if (node.meta?.role === 'secret') return true
+  switch (node.type) {
+    case 'object': {
+      const properties = node.dict ?? {}
+      return Object.values(properties).some(containsSecret)
+    }
+    case 'array':
+    case 'dict':
+      return containsSecret(node.inner)
+    case 'tuple':
+    case 'union':
+    case 'intersect': {
+      const members = node.list ?? []
+      return members.some(containsSecret)
+    }
+    case 'transform':
+      return containsSecret(node.inner)
+    case 'lazy':
+      return containsSecret(resolveLazy(node))
+    default:
+      return false
+  }
 }
 
 function walk(node: SchemaNode | undefined, value: unknown, path: string[], secrets: RedactedSecret[]): unknown {
@@ -83,20 +150,66 @@ function walk(node: SchemaNode | undefined, value: unknown, path: string[], secr
       if (!Array.isArray(value)) return value
       return value.map((entry, index) => walk(node.inner, entry, [...path, String(index)], secrets))
     }
-    default:
-      // TODO(settings-wire-redaction): Fail closed instead — a secret reachable
-      // only through a union, intersection, or transform is returned verbatim
-      // here, with nothing recording that it was missed.
+    case 'tuple': {
+      if (!Array.isArray(value)) return value
+      const members = node.list ?? []
+      return value.map((entry, index) => {
+        const member = members[index] ?? members[members.length - 1]
+        return member === undefined ? entry : walk(member, entry, [...path, String(index)], secrets)
+      })
+    }
+    case 'transform':
+      // Unwrap the wrapped schema so a secret declared on a field inside a
+      // transform (e.g. transform(object({ key: secret() }))) is still stripped
+      // instead of passing through verbatim.
+      return walk(node.inner, value, path, secrets)
+    case 'lazy':
+      return walk(resolveLazy(node), value, path, secrets)
+    case 'union':
+    case 'intersect': {
+      const members = node.list ?? []
+      if (members.some(containsSecret)) {
+        throw new RedactionError(
+          `settings redaction: a secret is declared inside a ${node.type} member at "${path.join('.')}"; ` +
+          'redaction cannot locate it positionally, move the field into an object/array/dict container',
+        )
+      }
+      // No member tree declares a secret, so the value cannot carry a
+      // schema-declared secret; this also covers schemastery types
+      // implemented as unions (e.g. `date`).
       return value
+    }
+    case 'string':
+    case 'number':
+    case 'boolean':
+    case 'const':
+    case 'any':
+    case 'never':
+    case 'bitset':
+    case 'function':
+    case 'date':
+    case 'regExp':
+    case 'arrayBuffer':
+    case 'natural':
+    case 'percent':
+      // Leaf nodes carry no child structure; only `meta.role` can make them
+      // secret, and that was handled at the entry check.
+      return value
+    default:
+      throw new RedactionError(
+        `settings redaction: cannot traverse schema node type "${String(node.type)}" at "${path.join('.')}"; ` +
+        'fail-closed — add explicit handling for this node type',
+      )
   }
 }
 
 /**
  * Remove every `role('secret')` field a schema declares from a value. The
- * walker follows `object`, `dict`, and `array` containers; a secret must be
- * declared directly on a field reachable through those containers (a secret
- * buried inside a union branch or transform is not reachable and must not be
- * modeled that way). The input is never mutated.
+ * walker follows `object`, `dict`, `array`, `tuple`, and unwraps `transform` and
+ * `lazy`; a secret declared on a field reachable through those containers is
+ * stripped. A secret buried inside a union/intersection member, or a schema
+ * node type this walker cannot traverse, throws {@link RedactionError}
+ * (fail-closed) instead of leaking the value. The input is never mutated.
  * @param schema - live schemastery schema describing the value.
  * @param value - the value to strip; `undefined` yields an empty record with
  *   object-property secret slots still enumerated.

@@ -31,7 +31,7 @@ async function tempDir(): Promise<string> {
 
 async function boot(config: ConstructorParameters<typeof LocalCredentialProvider>[1]): Promise<Context> {
   const ctx = new Context()
-  const fiber = ctx.plugin(LocalCredentialProvider, config)
+  const fiber = ctx.plugin(LocalCredentialProvider, { encryptAtRest: false, ...config })
   cleanups.push(async () => {
     await fiber.dispose()
   })
@@ -50,12 +50,22 @@ function updates(ctx: Context): CredentialRef[] {
 describe('resolveSpec', () => {
   it('defaults to .credentials.yaml under the harness home with watching on', () => {
     const spec = resolveSpec({ dshHome: '/custom/home' })
-    expect(spec).toEqual({ filename: resolve('/custom/home/.credentials.yaml'), watch: true, debounceMs: 100 })
+    expect(spec).toEqual({
+      filename: resolve('/custom/home/.credentials.yaml'),
+      watch: true,
+      debounceMs: 100,
+      encryptAtRest: process.platform === 'win32',
+    })
   })
 
   it('lets an explicit path win over the home', () => {
     const spec = resolveSpec({ path: '/etc/dsh/creds.yaml', dshHome: '/ignored', watch: false, debounceMs: 5 })
-    expect(spec).toEqual({ filename: resolve('/etc/dsh/creds.yaml'), watch: false, debounceMs: 5 })
+    expect(spec).toEqual({
+      filename: resolve('/etc/dsh/creds.yaml'),
+      watch: false,
+      debounceMs: 5,
+      encryptAtRest: process.platform === 'win32',
+    })
   })
 })
 

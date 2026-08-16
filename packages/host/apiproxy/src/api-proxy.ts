@@ -4,6 +4,7 @@
  */
 
 import { randomUUID } from 'node:crypto'
+import { readFileSync } from 'node:fs'
 import { mkdir, stat } from 'node:fs/promises'
 import { dirname } from 'node:path'
 import type { Context } from '@deepseek-ai/cordis'
@@ -376,9 +377,73 @@ async function buildModelCatalog(ctx: Context): Promise<{
   }
 }
 
-/** Wrap an error result echoing the request's rpcId. */
+/**
+ * Sanitize an error message before it crosses the API wire. Strips absolute
+ * paths (Windows and POSIX), URL credentials/query strings, secret-shaped
+ * tokens, and control characters, and caps the length. The raw error text
+ * stays available in host logs; the wire copy must not carry deployment
+ * internals.
+ */
+function redactForWire(text: string): string {
+  let out = text
+  // Windows absolute paths: C:\..., \\?\..., \\server\share. The drive-letter
+  // branch carries a lookbehind so the "s:/" inside "https://" is never
+  // mistaken for a drive.
+  out = out.replace(/(?<![A-Za-z0-9])(?:[A-Za-z]:[\\/]|\\\\\?\\|\\\\[A-Za-z0-9.-]+[\\/])[^\s"'\`]+/g, '<path>')
+  // POSIX absolute paths: /a/b/c
+  out = out.replace(/(?<![A-Za-z0-9_.-])\/[A-Za-z0-9_.-]+(?:\/[A-Za-z0-9_.-]+)+/g, '<path>')
+  // URLs: strip credentials and query/fragment, keep the origin and path.
+  out = out.replace(/\bhttps?:\/\/[^\s"'\`]+/gi, (match) => {
+    try {
+      const parsed = new URL(match)
+      parsed.username = ''
+      parsed.password = ''
+      parsed.search = ''
+      parsed.hash = ''
+      return parsed.toString()
+    } catch {
+      return '<url>'
+    }
+  })
+  // Secret-shaped tokens: platform key prefixes and long base64/hex runs.
+  out = out.replace(/\b(?:sk|pk|rk|ghp|gho|AKIA|ASIA)[A-Za-z0-9_-]{8,}\b/g, '<secret>')
+  out = out.replace(/(?<![A-Za-z0-9])[A-Za-z0-9+/]{40,}={0,2}(?![A-Za-z0-9+/])/g, '<secret>')
+  out = out.replace(/\b[0-9a-fA-F]{32,}\b/g, '<secret>')
+  // Control characters (keep newlines/tabs for readability).
+  out = out.replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F]/g, ' ')
+  if (out.length > 500) out = out.slice(0, 500) + '…'
+  return out
+}
+
+/** Detail fields whose values are prose and therefore redacted with the message. */
+const PROSE_DETAIL_KEYS = new Set(['reason', 'detail', 'message', 'description', 'error'])
+
+/**
+ * Sanitize a wire error payload's free-text fields (message, and detail
+ * fields whose values are prose). Structured identifier fields (path,
+ * sessionId, agentPreset, ...) pass through untouched so the UI keeps their
+ * functional meaning.
+ */
+function sanitizeErrorPayload(error: RpcError): RpcError {
+  const details: Record<string, unknown> = { ...error.details }
+  for (const [key, value] of Object.entries(details)) {
+    if (typeof value === 'string' && PROSE_DETAIL_KEYS.has(key)) {
+      details[key] = redactForWire(value)
+    } else if (Array.isArray(value) && key === 'errors') {
+      details[key] = value.map(entry => typeof entry === 'string' ? redactForWire(entry) : entry)
+    }
+  }
+  // RpcError is a closed union discriminated by code; rebuilding the payload
+  // widens the details union, so the whole object is re-narrowed explicitly.
+  return { ...error, message: redactForWire(error.message), details: details as RpcError['details'] } as RpcError
+}
+
+/** Package version served by host.describe, read from the apiproxy manifest. */
+const PACKAGE_VERSION = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8')).version as string
+
+/** Wrap an error result echoing the request's rpcId (wire copy is sanitized). */
 function err<T>(request: RpcRequest<unknown>, error: RpcError): RpcResponse<T> {
-  return { rpcId: request.rpcId, result: { ok: false, error } }
+  return { rpcId: request.rpcId, result: { ok: false, error: sanitizeErrorPayload(error) } }
 }
 
 /**
@@ -2922,10 +2987,9 @@ export function createApiProxy(ctx: Context, defaults: ApiProxyDefaults): ApiPro
 
     host: {
       describe(request) {
-        // TODO: version should read apps/cli's package.json; placeholder for now.
         const selection = defaults.defaultModelSelection()
         return Promise.resolve(ok(request, {
-          version: '0.0.1',
+          version: PACKAGE_VERSION,
           // Same source as session.create's fallback: the UI's default project
           // must match where an unspecified-cwd session actually lands.
           cwd: defaults.cwd,
